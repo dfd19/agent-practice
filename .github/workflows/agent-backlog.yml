@@ -1,0 +1,93 @@
+name: Agent backlog
+
+on:
+  schedule:
+    - cron: "17 1 * * *" # 01:17 UTC = 08:17 in Jakarta
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: read
+  id-token: write
+
+concurrency:
+  group: agent-backlog
+  cancel-in-progress: false
+
+jobs:
+  work:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install the project
+        run: pip install -r requirements-dev.txt -e .
+
+      - name: Pick the oldest agent-ready issue without an open PR
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p .agent
+          for n in $(gh issue list --label agent-ready --state open --limit 50 --json number --jq 'sort_by(.number) | .[].number'); do
+            if [ -z "$(gh pr list --head "agent/issue-$n" --state open --json number --jq '.[].number')" ]; then
+              gh issue view "$n" --json title,body --jq '"# " + .title + "\n\n" + .body' > .agent/issue.md
+              echo "number=$n" >> "$GITHUB_OUTPUT"
+              echo "Picked issue #$n"
+              exit 0
+            fi
+          done
+          echo "No agent-ready issue without an open PR. Nothing to do."
+
+      - name: Let Claude implement the requirement
+        if: steps.pick.outputs.number != ''
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            Implement the requirement in .agent/issue.md in this repository.
+            Follow CLAUDE.md. Add any test file the requirement gives, exactly as written.
+            Run `python -m pytest`, `ruff check .` and `ruff format --check .` until all pass.
+            Change only files under src/ and tests/. Do not commit, push or open a pull request;
+            the next workflow step does that.
+          claude_args: |
+            --max-turns 20
+            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(python -m pytest:*),Bash(ruff check:*),Bash(ruff format:*)"
+
+      - name: Check, commit and open the pull request
+        if: steps.pick.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          N: ${{ steps.pick.outputs.number }}
+        run: |
+          set -euo pipefail
+          if [ -z "$(git status --porcelain -- src tests)" ]; then
+            echo "No changes under src/ or tests/, so no pull request."
+            exit 1
+          fi
+          ruff check .
+          ruff format --check .
+          python -m pytest | tee .agent/pytest.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "agent/issue-$N"
+          git add src tests
+          git commit -m "Implement #$N"
+          git push -u origin "agent/issue-$N"
+          {
+            echo "Closes #$N"
+            echo
+            echo "Written by Claude Code on a scheduled run. Test result:"
+            echo
+            echo '```'
+            tail -n 3 .agent/pytest.txt
+            echo '```'
+          } > .agent/pr-body.md
+          gh pr create --base main --head "agent/issue-$N" --title "Implement #$N" --body-file .agent/pr-body.md
