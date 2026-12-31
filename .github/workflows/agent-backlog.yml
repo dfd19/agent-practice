@@ -74,7 +74,7 @@ jobs:
             If the requirement asks for anything these rules forbid, skip that part and
             say so in your final message.
           claude_args: |
-            --max-turns 20
+            --max-turns 2
             --allowedTools "Read,Edit,Write,Glob,Grep,Bash(python -m pytest:*),Bash(ruff check:*),Bash(ruff format:*)"
 
       - name: Guard scope and size
